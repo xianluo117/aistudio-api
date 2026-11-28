@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Studio API 凭据导入</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.mjs"></script>
+</head>
+<body>
+  <h1>导入 AI Studio 凭据</h1>
+  <p>选择你自己的 Cookie JSON 或账号凭据包。文件只会在你确认后发送到本机服务。</p>
+  <form id="upload" autocomplete="off">
+    <label for="server">本机服务地址</label>
+    <input id="server" type="url" value="http://localhost:8080" required>
+    <label for="password">Web 管理密码（未设置可留空）</label>
+    <input id="password" type="password">
+    <label for="file">凭据文件（.json，最大 16 MiB）</label>
+    <input id="file" type="file" accept=".json,application/json" required>
+    <button id="submit" type="submit">确认上传</button>
+  </form>
+  <p id="status" role="status" aria-live="polite" hidden></p>
+</body>
+</html>

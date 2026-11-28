@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "AI Studio API 凭据导入",
+  "version": "1.0.0",
+  "description": "手动将选定的 JSON 凭据文件上传到本机的 aistudio-api。",
+  "action": {
+    "default_title": "导入 AI Studio 凭据"
+  },
+  "background": {
+    "service_worker": "open.js"
+  },
+  "host_permissions": ["http://localhost/*", "http://127.0.0.1/*"]
+}

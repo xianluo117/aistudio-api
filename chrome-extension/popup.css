@@ -1,0 +1,11 @@
+:root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
+body { box-sizing: border-box; max-width: 480px; margin: 8vh auto 0; padding: 24px; }
+h1 { margin: 0; font-size: 20px; }
+p { margin: 8px 0 16px; }
+form { display: grid; gap: 6px; }
+label { font-weight: 600; }
+input, button { box-sizing: border-box; min-width: 0; padding: 7px; font: inherit; }
+input { margin-bottom: 6px; }
+button { cursor: pointer; font-weight: 600; }
+button:disabled { cursor: wait; }
+#status { margin-bottom: 0; overflow-wrap: anywhere; }
