@@ -35,6 +35,7 @@ from aistudio_api.api.schemas import (
 from aistudio_api.api.state import runtime_state
 from aistudio_api.application.account_orchestrator import (
     MAX_RETRIES,
+    AffinityRequest,
     ensure_active_account,
     get_max_retries,
     record_rotator_event,
@@ -44,6 +45,7 @@ from aistudio_api.application.chat_service import (
     NormalizedGeminiRequest,
     normalize_gemini_request,
 )
+from aistudio_api.application.session_affinity import MAX_HISTORY_CHARS
 from aistudio_api.domain.errors import (
     AccountRestrictedError,
     AccountVerificationRequiredError,
@@ -185,10 +187,24 @@ async def _prepare_content_request(
     *,
     force_recreate_signer: bool = False,
     ctx: SessionContext | None = None,
+    affinity: bool = False,
 ) -> PreparedRequest:
     """显式持有本次签名快照，普通与流式请求共用相同的上下文绑定。"""
     if prepared is not None and not force_recreate_signer:
-        if _is_prepared_binding_current(prepared):
+        previous = prepared.ctx
+        if affinity:
+            binding_current = (
+                previous is not None
+                and ctx is not None
+                and previous.auth_file == ctx.auth_file
+                and previous.cookie_id == ctx.cookie_id
+                and previous.auth_user == ctx.auth_user
+                and previous.tier == ctx.tier
+                and _is_request_generation_current(previous)
+            )
+        else:
+            binding_current = _is_prepared_binding_current(prepared)
+        if binding_current:
             return prepared
         logger.info("缓存签名的账户绑定已变化，重新准备请求")
     if isinstance(ctx, SessionContext):
@@ -238,7 +254,13 @@ class Auth403RetryManager:
     由处理入口在当次请求中消费后立即归零，避免重复触发昂贵的冷启动。
     """
 
-    def __init__(self, max_retries: int = AUTH_403_MAX_RETRIES) -> None:
+    def __init__(
+        self,
+        max_retries: int = AUTH_403_MAX_RETRIES,
+        *,
+        affinity: AffinityRequest | None = None,
+    ) -> None:
+        self.affinity = affinity
         self.count: int = 0
         self.max_retries: int = max_retries
         self.current_prepared: PreparedRequest | None = None
@@ -357,7 +379,10 @@ class Auth403RetryManager:
             self.pinned_ctx = None
             self.force_recreate_signer = True
             _, failed_id = _request_account(request_ctx)
-            if await try_switch_account(
+            switch_account = (
+                self.affinity.failover if self.affinity else try_switch_account
+            )
+            if await switch_account(
                 model=model,
                 failed_account_id=failed_id,
                 expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
@@ -536,12 +561,16 @@ async def handle_attempt_exception(
     normalized_model: str | None,
     request_ctx: SessionContext | None = None,
     has_yielded_data: bool = False,
+    affinity: AffinityRequest | None = None,
 ) -> bool:
     """Handle per-attempt error classification and account switching.
 
     Returns True if the operation should be retried, or raises HTTPException / re-raises.
     """
     target_model = normalized_model or model_path
+    switch_account = affinity.failover if affinity else try_switch_account
+    if affinity is not None and isinstance(exc, HTTPException):
+        raise exc
     if isinstance(exc, StaleSessionError):
         if not has_yielded_data:
             logger.info("请求凭据代际已更新，重新准备请求: model=%s", target_model)
@@ -607,7 +636,7 @@ async def handle_attempt_exception(
         if not _is_request_generation_current(request_ctx):
             return True
         logger.warning("账号登录态已失效: account=%s, %s", failed_id, exc)
-        if not has_yielded_data and await try_switch_account(
+        if not has_yielded_data and await switch_account(
             model=target_model,
             failed_account_id=failed_id,
             is_session_expired=True,
@@ -655,7 +684,7 @@ async def handle_attempt_exception(
                 disabled is not None and not disabled.enabled,
                 exc,
             )
-        if not has_yielded_data and await try_switch_account(
+        if not has_yielded_data and await switch_account(
             model=target_model,
             failed_account_id=failed_id,
             expected_cookie_id=request_ctx.cookie_id if request_ctx else None,
@@ -686,7 +715,7 @@ async def handle_attempt_exception(
         logger.warning(
             "账号触发 429 限流: model=%s, detail=%s", target_model, upstream_detail
         )
-        if not has_yielded_data and await try_switch_account(
+        if not has_yielded_data and await switch_account(
             model=target_model, failed_account_id=failed_id
         ):
             logger.warning(
@@ -760,9 +789,7 @@ async def handle_attempt_exception(
                 max_retries,
                 exc,
             )
-            if await try_switch_account(
-                model=target_model, failed_account_id=failed_id
-            ):
+            if await switch_account(model=target_model, failed_account_id=failed_id):
                 logger.info("已切换账号重试 (%d/%d)", attempt + 1, max_retries)
                 return True
         runtime_state.record(target_model, "errors")
@@ -813,9 +840,11 @@ async def _do_generate_content(
     model_path: str,
     req: GeminiGenerateContentRequest,
     client: AIStudioClient,
+    *,
+    affinity: AffinityRequest | None = None,
 ) -> GeminiGenerateContentResponse:
     last_error: Exception | None = None
-    auth_manager = Auth403RetryManager()
+    auth_manager = Auth403RetryManager(affinity=affinity)
     max_retries = _effective_max_retries()
     total_attempts = max_retries + AUTH_403_MAX_RETRIES
     ordinary_attempt = 0
@@ -827,12 +856,15 @@ async def _do_generate_content(
         request_ctx: SessionContext | None = None
         try:
             normalized = normalize_gemini_request(req, model_path)
-            ensured_ctx = await ensure_active_account(attempt, model=model_path)
-            effective_ctx = auth_manager.pinned_ctx or (
-                ensured_ctx
-                if isinstance(ensured_ctx, SessionContext)
-                else _request_context_snapshot(client)
-            )
+            if affinity is not None:
+                effective_ctx = affinity.select(normalized.model)
+            else:
+                ensured_ctx = await ensure_active_account(attempt, model=model_path)
+                effective_ctx = auth_manager.pinned_ctx or (
+                    ensured_ctx
+                    if isinstance(ensured_ctx, SessionContext)
+                    else _request_context_snapshot(client)
+                )
             request_ctx = effective_ctx
             _request_account(request_ctx)
             logger.info(
@@ -850,6 +882,7 @@ async def _do_generate_content(
                 auth_manager.current_prepared,
                 force_recreate_signer=force_recreate,
                 ctx=effective_ctx,
+                affinity=affinity is not None,
             )
             request_ctx = prepared.ctx or effective_ctx
             auth_manager.current_prepared = prepared
@@ -888,6 +921,18 @@ async def _do_generate_content(
                 ct,
             )
             cand = output.candidates[0] if output.candidates else None
+            if (
+                affinity is not None
+                and affinity.history is not None
+                and cand is not None
+            ):
+                visible = [part for part in cand.parts if part.kind != "thinking"]
+                if final_fr in {"STOP", "MAX_TOKENS"} and all(
+                    part.kind == "text" for part in visible
+                ):
+                    affinity.remember_reply(
+                        "".join(part.text or "" for part in visible)
+                    )
             return GeminiGenerateContentResponse(
                 candidates=[
                     GeminiCandidateResponse(
@@ -924,6 +969,7 @@ async def _do_generate_content(
                 model_path=model_path,
                 normalized_model=normalized.model if normalized else None,
                 request_ctx=request_ctx,
+                affinity=affinity,
             ):
                 # 403 单独计数，普通失败不能借用认证重试预算。
                 ordinary_attempt += 1
@@ -931,6 +977,9 @@ async def _do_generate_content(
                 auth_manager.pinned_ctx = None
                 continue
             raise
+        finally:
+            if affinity is not None:
+                affinity.release()
 
     # 耗尽预算时保留最后一次故障类型，不能统一伪装成配额耗尽。
     error = last_error or TransportError("Request retry budget exhausted.")
@@ -985,13 +1034,19 @@ async def handle_gemini_generate_content(
     client: AIStudioClient,
     *,
     stream: bool,
+    affinity: AffinityRequest | None = None,
 ):
     if stream:
         return _build_gemini_streaming_response(
-            client=client, req=req, model_path=model_path
+            client=client, req=req, model_path=model_path, affinity=affinity
         )
     # 启动非流式生成任务并提供防 524 代理超时的保活机制 (NONSTREAM_KEEPALIVE)
-    gen_task = asyncio.create_task(_do_generate_content(model_path, req, client))
+    generation = (
+        _do_generate_content(model_path, req, client, affinity=affinity)
+        if affinity is not None
+        else _do_generate_content(model_path, req, client)
+    )
+    gen_task = asyncio.create_task(generation)
     try:
         # 前 10 秒直接等待结果；绝大多数请求在此期间返回标准对象
         return await asyncio.wait_for(asyncio.shield(gen_task), timeout=10.0)
@@ -1228,6 +1283,7 @@ def _build_gemini_streaming_response(
     client: AIStudioClient,
     req: GeminiGenerateContentRequest,
     model_path: str,
+    affinity: AffinityRequest | None = None,
 ) -> StreamingResponse:
     async def stream_with_retries():
         normalized = None
@@ -1246,7 +1302,7 @@ def _build_gemini_streaming_response(
             saw_terminal_finish_reason = False
             stream_completed = False
             last_stream_error: Exception | None = None
-            auth_manager = Auth403RetryManager()
+            auth_manager = Auth403RetryManager(affinity=affinity)
             max_retries = _effective_max_retries()
             total_attempts = max_retries + AUTH_403_MAX_RETRIES
             ordinary_attempt = 0
@@ -1254,6 +1310,10 @@ def _build_gemini_streaming_response(
                 if ordinary_attempt >= max_retries:
                     break
                 has_yielded_data = False
+                request_ctx = None
+                history_pieces: list[str] = []
+                history_size = 0
+                remember_history = affinity is not None and affinity.history is not None
                 last_stream_error = None
                 final_usage = None
                 final_finish_reason = "STOP"
@@ -1262,14 +1322,17 @@ def _build_gemini_streaming_response(
                 saw_terminal_finish_reason = False
                 try:
                     normalized = normalize_gemini_request(req, model_path)
-                    ensured_ctx = await ensure_active_account(
-                        stream_attempt, model=model_path
-                    )
-                    effective_ctx = auth_manager.pinned_ctx or (
-                        ensured_ctx
-                        if isinstance(ensured_ctx, SessionContext)
-                        else _request_context_snapshot(client)
-                    )
+                    if affinity is not None:
+                        effective_ctx = affinity.select(normalized.model)
+                    else:
+                        ensured_ctx = await ensure_active_account(
+                            stream_attempt, model=model_path
+                        )
+                        effective_ctx = auth_manager.pinned_ctx or (
+                            ensured_ctx
+                            if isinstance(ensured_ctx, SessionContext)
+                            else _request_context_snapshot(client)
+                        )
                     request_ctx = effective_ctx
                     _request_account(request_ctx)
                     force_recreate = auth_manager.force_recreate_signer
@@ -1280,6 +1343,7 @@ def _build_gemini_streaming_response(
                         auth_manager.current_prepared,
                         force_recreate_signer=force_recreate,
                         ctx=effective_ctx,
+                        affinity=affinity is not None,
                     )
                     request_ctx = prepared.ctx or effective_ctx
                     auth_manager.current_prepared = prepared
@@ -1371,6 +1435,19 @@ def _build_gemini_streaming_response(
                                 )
                                 if chunk:
                                     buffered_thought_sig = None
+                                    if remember_history:
+                                        if event_type == "body" and isinstance(
+                                            text, str
+                                        ):
+                                            history_size += len(text)
+                                            if history_size <= MAX_HISTORY_CHARS:
+                                                history_pieces.append(text)
+                                            else:
+                                                remember_history = False
+                                                history_pieces.clear()
+                                        elif event_type != "thinking":
+                                            remember_history = False
+                                            history_pieces.clear()
                                     if not has_yielded_data:
                                         ttft_ms = (
                                             time.perf_counter() - stream_start_time
@@ -1400,6 +1477,13 @@ def _build_gemini_streaming_response(
                         raise TransportError(
                             "Gemini 4 stream ended without a terminal finish_reason (incomplete response)"
                         )
+                    if (
+                        remember_history
+                        and affinity is not None
+                        and saw_terminal_finish_reason
+                        and final_finish_reason in {"STOP", "MAX_TOKENS"}
+                    ):
+                        affinity.remember_reply("".join(history_pieces))
                     auth_manager.current_prepared = None
                     stream_completed = True
                     break
@@ -1434,12 +1518,16 @@ def _build_gemini_streaming_response(
                         normalized_model=normalized.model if normalized else None,
                         request_ctx=request_ctx,
                         has_yielded_data=has_yielded_data,
+                        affinity=affinity,
                     ):
                         ordinary_attempt += 1
                         auth_manager.current_prepared = None
                         auth_manager.pinned_ctx = None
                         continue
                     raise
+                finally:
+                    if affinity is not None:
+                        affinity.release()
 
             if not stream_completed and last_stream_error is not None:
                 raise last_stream_error

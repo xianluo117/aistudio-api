@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import time
+from uuid import uuid4
+
+from fastapi import HTTPException
 
 from aistudio_api.api.state import runtime_state
+from aistudio_api.application.session_affinity import (
+    MAX_HISTORY_CHARS,
+    SessionBindings,
+    SessionKey,
+    TextTurn,
+    history_digest,
+)
 from aistudio_api.infrastructure.gateway.session import GatewaySession, SessionContext
 from aistudio_api.infrastructure.utils.logger import get_logger
 
@@ -349,12 +359,106 @@ async def _resolve_active_session_context() -> SessionContext | None:
     return None
 
 
+class AffinityRequest:
+    """An opt-in generation request; retries never switch the global account."""
+
+    def __init__(
+        self,
+        key: SessionKey | None,
+        *,
+        scope: str = "",
+        history: tuple[str, list[TextTurn]] | None = None,
+    ) -> None:
+        self.key = key
+        self.scope = scope
+        self.history = history
+        self.excluded: set[str] = set()
+        self._lease: tuple[SessionBindings, str] | None = None
+        self._is_auto = key is None
+        self._incoming: SessionKey | None = None
+        if history is not None and len(history[1]) >= 3:
+            instruction, turns = history
+            self._incoming = history_digest(scope, instruction, turns[:-1])
+
+    def remember_reply(self, text: str) -> None:
+        if self.history is None or not text or self._lease is None:
+            return
+        instruction, turns = self.history
+        if (
+            len(text) + len(instruction) + sum(len(turn[1]) for turn in turns)
+            > MAX_HISTORY_CHARS
+        ):
+            return
+        bindings, account = self._lease
+        key = self.key or (f"auto:{self.scope}", uuid4().hex)
+        bindings.remember(
+            history_digest(self.scope, instruction, [*turns, ("model", text)]),
+            key,
+            account,
+            new=self.key is None,
+        )
+
+    def select(self, model: str) -> SessionContext:
+        rotator = runtime_state.rotator
+        account_service = runtime_state.account_service
+        if rotator is not None and account_service is not None:
+            candidates = rotator.get_affinity_candidates(model, self.excluded)
+            bindings = rotator.session_bindings
+            if self._incoming is not None:
+                self.key = bindings.match(self._incoming)
+            while candidates:
+                account_id = bindings.acquire(
+                    self.key, candidates, by_load=self._is_auto
+                )
+                self._lease = (bindings, account_id)
+                path = account_service.get_account_auth_path(account_id)
+                if path is not None:
+                    context = GatewaySession.load_account_context(str(path))
+                    if context.cookies:
+                        return context
+                self.release()
+                self.excluded.add(account_id)
+                del candidates[account_id]
+        raise HTTPException(
+            503, detail="No available accounts for this session and model."
+        )
+
+    def release(self) -> None:
+        if self._lease is not None:
+            bindings, account_id = self._lease
+            self._lease = None
+            bindings.release(self.key, account_id)
+
+    async def failover(
+        self,
+        model: str,
+        failed_account_id: str | None,
+        *,
+        is_session_expired: bool = False,
+        expected_cookie_id: str | None = None,
+    ) -> bool:
+        rotator = runtime_state.rotator
+        service = runtime_state.account_service
+        if rotator is None or not failed_account_id:
+            return False
+        if (
+            expected_cookie_id is not None
+            and service is not None
+            and not service.is_cookie_generation_current(
+                failed_account_id, expected_cookie_id
+            )
+        ):
+            return True
+        if is_session_expired:
+            rotator.record_session_expired(failed_account_id, model=model)
+        self.excluded.add(failed_account_id)
+        return bool(rotator.get_affinity_candidates(model, self.excluded))
+
+
 async def ensure_active_account(
     attempt: int, model: str | None = None
 ) -> SessionContext | None:
     """每次尝试核对真实会话绑定并返回 SessionContext 快照，权益不足时抢切，无可用账号时立即拒绝。"""
-    from fastapi import HTTPException
-
     account_svc = runtime_state.account_service
     rotator = runtime_state.rotator
     current = account_svc.get_active_account() if account_svc else None

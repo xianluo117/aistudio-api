@@ -148,29 +148,26 @@ class GatewaySession:
         ):
             return self._active_context
 
-        target_auth_user = get_auth_user_from_meta(auth_file)
-        target_tier = get_tier_from_meta(auth_file)
-        cookies = load_cookies_from_auth_file(auth_file)
-
-        self._auth_file = auth_file
-        self._auth_user = target_auth_user
-        self._tier = target_tier
-
-        new_context = SessionContext(
-            auth_user=target_auth_user,
-            auth_file=auth_file,
-            tier=target_tier,
-            cookies=cookies,
-            cookie_id=get_cookie_id_from_meta(auth_file),
-        )
-        self._active_context = new_context
+        new_context = self.load_account_context(auth_file)
+        self.set_ready_context(new_context)
         log.info(
             "会话已切换: auth_file=%s, u/%s, tier=%s",
             auth_file,
-            target_auth_user,
-            target_tier,
+            new_context.auth_user,
+            new_context.tier,
         )
         return new_context
+
+    @staticmethod
+    def load_account_context(auth_file: str | None) -> SessionContext:
+        """Load request-local credentials without changing the active account."""
+        return SessionContext(
+            auth_user=get_auth_user_from_meta(auth_file),
+            auth_file=auth_file,
+            tier=get_tier_from_meta(auth_file),
+            cookies=load_cookies_from_auth_file(auth_file),
+            cookie_id=get_cookie_id_from_meta(auth_file),
+        )
 
     async def generate_snapshot(
         self,

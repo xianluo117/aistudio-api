@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from aistudio_api.application.session_affinity import SessionBindings
 from aistudio_api.config import resolve_rotator_state_file, settings
 from aistudio_api.infrastructure.utils.common import atomic_write_json
 
@@ -456,6 +457,7 @@ class AccountRotator:
 
     def __init__(self, account_store: AccountStore) -> None:
         self._store = account_store
+        self.session_bindings = SessionBindings()
         self._stats: dict[str, AccountStats] = {}
         self._lock = asyncio.Lock()
         self._last_saved_time: float = 0.0
@@ -780,6 +782,18 @@ class AccountRotator:
             + stickiness_bonus
             - min(100.0, idle_minutes * 0.5)
         )
+
+    def get_affinity_candidates(
+        self, model: str, excluded: set[str]
+    ) -> dict[str, float]:
+        from aistudio_api.infrastructure.gateway.model_discovery import model_discovery
+
+        required_tiers = model_discovery.get_required_tiers(model)
+        return {
+            account.id: self._score_candidate(account, stats, model, None)
+            for account, stats in self._get_eligible_candidates(model, required_tiers)
+            if account.id not in excluded and self._store.get_auth_path(account.id)
+        }
 
     async def get_next_account(
         self,
